@@ -2,20 +2,49 @@
 
 import { changeRequestKey } from '@deepseek-ai/dsh-experimental-forge'
 import type {
-  BranchUpdateRequest, ChangeRequestDescription, ChangeRequestIssue, ChangeRequestKey, ChangeRequestRef, ChangeRequestSnapshot,
+  AutoMergeRequest,
+  BranchUpdateRequest,
+  ChangeRequestActivity,
+  ChangeRequestDescription,
+  ChangeRequestIssue,
+  ChangeRequestKey,
+  ChangeRequestRef,
+  ChangeRequestSnapshot,
   ChangeRequestSummary,
-  ForgeActionFailure, ForgeCommit, ForgeCommitList, ForgeFailure, ForgeProvider, ForgeReadiness, ForgeRepository, ForgeRerunRequest,
-  ForgeReviewData, ForgeReviewerCandidate, ForgeReviewersRequest, ForgeReviewRequest, ForgeReviewResult, ForgeReviewWrite,
-  ForgeReviewWriteResult, ForgeViewerCapability, ForgeViewerFilter, ForgeViewerList, ForgeViewerQuery, MergeRequest,
+  ForgeActionFailure,
+  ForgeCommentId,
+  ForgeCommit,
+  ForgeCommitList,
+  ForgeFailure,
+  ForgeProvider,
+  ForgeReadiness,
+  ForgeRepository,
+  ForgeRerunRequest,
+  ForgeReviewData,
+  ForgeReviewerCandidate,
+  ForgeReviewersRequest,
+  ForgeReviewRequest,
+  ForgeReviewResult,
+  ForgeReviewWrite,
+  ForgeReviewWriteResult,
+  ForgeViewerCapability,
+  ForgeViewerFilter,
+  ForgeViewerList,
+  ForgeViewerQuery,
+  MergeRequest,
 } from '@deepseek-ai/dsh-experimental-forge'
+import type { ForgeConversationComment, ForgeJob, ForgeJobId, ForgePollIntervals } from './fork-types.ts'
 import { z } from 'zod'
+import { activityItems, loadTimeline, scheduledMergeOf } from './activity.ts'
+import type { ScheduledMerge } from './activity.ts'
 import { actionFailure, ForgejoApi } from './api.ts'
 import type { ApiFailure, ApiResult } from './api.ts'
+import { readJobLog, readJobs } from './jobs.ts'
 import { isCommit, textPatch } from './patch.ts'
 import { pool } from './pool.ts'
 import { loadComments, loadReviews, readReviewThreads, unresolvedCount } from './review.ts'
 import {
-  branchSchema, combinedStatusSchema, commitSchema, issueSchema, pullSchema, repoSchema, runsSchema, userSchema,
+  branchSchema, combinedStatusSchema, commitSchema, issueCommentSchema, issueSchema, pullSchema, repoSchema, runsSchema, userSchema,
 } from './schemas.ts'
 import type { PullNode } from './schemas.ts'
 import { closingNumbers, snapshotOf, summaryOf } from './status.ts'
@@ -37,6 +66,8 @@ const CHECKS = 50
 export interface ForgejoLimits {
   /** Most review threads one review read returns. */
   readonly maxReviewThreads: number
+  /** Most activity items one activity read returns, the latest ones when there are more. */
+  readonly maxActivityItems: number
   /** Most commits one commit listing returns. */
   readonly maxCommits: number
   /** Most requests one status fetch runs at once. */
@@ -50,6 +81,12 @@ interface ClosingIssues {
   readonly updatedAt: string
   readonly issues: readonly ChangeRequestIssue[]
   readonly truncated: boolean
+}
+
+/** The automatic merge a pull request had at an update time; `null` means none is scheduled. */
+interface KeptSchedule {
+  readonly updatedAt: string
+  readonly scheduled: ScheduledMerge | null
 }
 
 /** A viewer list entry for a pull request whose head, checks, or reviews could not be read. */
@@ -66,8 +103,6 @@ function unreadSummary(hit: Hit): ChangeRequestSummary {
     reviewDecision: 'none',
     viewerReview: null,
     viewerRequest: null,
-    closingIssues: [],
-    closingIssuesTruncated: false,
     updatedAt: hit.updatedAt,
   }
 }
@@ -79,16 +114,24 @@ export class ForgejoProvider implements ForgeProvider {
   readonly label = 'Forgejo'
   readonly changeRequestNoun = 'pull-request'
   readonly viewer: ForgeViewerCapability
+  readonly pollIntervals: ForgePollIntervals
   private readonly served: ReadonlySet<string>
   /** Closing issues by pull request; one entry per pull request this provider polled. */
   private readonly closing = new Map<ChangeRequestKey, ClosingIssues>()
+  /** Scheduled automatic merges by pull request, read again once the pull request's update time changes. */
+  private readonly schedules = new Map<ChangeRequestKey, KeptSchedule>()
 
   /**
    * @param api - Forgejo REST client.
    * @param hosts - host names this provider serves.
    * @param limits - read bounds.
+   * @param pollIntervals - poll intervals in place of the registry's, for hosts whose webhooks refresh the console.
    */
-  constructor(private readonly api: ForgejoApi, hosts: readonly string[], private readonly limits: ForgejoLimits) {
+  constructor(
+    private readonly api: ForgejoApi, hosts: readonly string[], private readonly limits: ForgejoLimits,
+    pollIntervals: ForgePollIntervals = {},
+  ) {
+    this.pollIntervals = pollIntervals
     this.hosts = [...new Set(hosts.map(host => host.toLowerCase()))]
     this.served = new Set(this.hosts)
     this.viewer = { hosts: this.hosts, filters: VIEWER_FILTERS, maxItems: limits.maxViewerItems }
@@ -158,12 +201,13 @@ export class ForgejoProvider implements ForgeProvider {
     const comments = await loadComments(this.api, ref, submitted, this.limits.maxConcurrentRequests, signal)
     if ('code' in comments) return comments
     const closing = await this.closingIssues(ref, pull.data, signal)
+    const scheduledMerge = await this.scheduledMerge(ref, pull.data, signal)
     return snapshotOf({
       ref, pull: pull.data, repo: repo.data, branch: branch?.success === true ? branch.data : undefined, combined: combined.data,
       checksTruncated: combined.data.total_count > combined.data.statuses.length,
       runs: runs?.success === true ? runs.data.workflow_runs : [], reviews,
       unresolvedThreads: unresolvedCount(comments.comments, pending, sha), threadsTruncated: comments.truncated,
-      closingIssues: closing.issues, closingIssuesTruncated: closing.truncated,
+      closingIssues: closing.issues, closingIssuesTruncated: closing.truncated, scheduledMerge,
       viewer: userRead.ok ? userSchema.safeParse(userRead.body).data?.login ?? null : null,
     })
   }
@@ -188,7 +232,7 @@ export class ForgejoProvider implements ForgeProvider {
       // A pull request whose status cannot be read stays in the list with what the search knows; opening it reports the failure.
       items[index] = 'code' in read ? unreadSummary(hit) : read
     })
-    return { viewer: found.viewer, items, total: hits.length }
+    return { viewer: found.viewer ?? '', items, total: hits.length }
   }
 
   /** Count every viewer list on one host from one set of searches. */
@@ -200,17 +244,16 @@ export class ForgejoProvider implements ForgeProvider {
     return new Map([...found.lists].map(([filter, hits]) => [filter, hits.length]))
   }
 
-  private async summaryOf(ref: ChangeRequestRef, viewer: string, signal: AbortSignal): Promise<ChangeRequestSummary | ForgeFailure> {
+  private async summaryOf(ref: ChangeRequestRef, viewer: string | null, signal: AbortSignal): Promise<ChangeRequestSummary | ForgeFailure> {
     const { host } = ref.repository
     const base = repositoryPath(ref)
     const pull = await this.pullOf(ref, signal)
     if ('code' in pull) return pull
     if (!isCommit(pull.head.sha)) return { code: 'unavailable', message: 'Forgejo reported a head that is not a commit' }
-    const [branchRead, statusRead, reviews, closing] = await Promise.all([
+    const [branchRead, statusRead, reviews] = await Promise.all([
       this.api.get(host, `${base}/branches/${encodeURIComponent(pull.base.ref)}`, signal),
       this.api.get(host, `${base}/commits/${pull.head.sha}/status?limit=${CHECKS}`, signal),
       loadReviews(this.api, ref, signal),
-      this.closingIssues(ref, pull, signal),
     ])
     if (!statusRead.ok) return statusRead.failure
     if (!branchRead.ok && branchRead.status !== 404) return branchRead.failure
@@ -220,7 +263,6 @@ export class ForgejoProvider implements ForgeProvider {
     const branch = branchRead.ok ? branchSchema.safeParse(branchRead.body) : undefined
     return summaryOf({
       ref, pull, branch: branch?.success === true ? branch.data : undefined, combined: combined.data, reviews,
-      closingIssues: closing.issues, closingIssuesTruncated: closing.truncated,
     }, viewer)
   }
 
@@ -244,7 +286,9 @@ export class ForgejoProvider implements ForgeProvider {
   async readiness(host: string, signal: AbortSignal): Promise<ForgeReadiness> {
     const failure = this.hostFailure(host)
     if (failure !== undefined) return { state: 'unavailable', message: failure.message, signIn: null }
-    const read = await this.api.get(host, 'user', signal)
+    // `repos/search` needs only read:repository; `user` needs read:user, which the console's read token does not carry, so
+    // probing it reported a working token as an unreachable host.
+    const read = await this.api.get(host, 'repos/search?limit=1', signal)
     if (read.ok) return { state: 'ready', message: null, signIn: null }
     return { state: read.failure.code === 'unauthenticated' ? 'unauthenticated' : 'unavailable', message: read.failure.message, signIn: null }
   }
@@ -260,6 +304,16 @@ export class ForgejoProvider implements ForgeProvider {
     return await this.send('PATCH', `${repositoryPath(ref)}/pulls/${ref.number}`, ref, signal, { title })
   }
 
+  /** Forgejo has no draft flag of its own: a pull request is a draft while its title starts with `WIP:`. */
+  async markDraft(ref: ChangeRequestRef, signal: AbortSignal): Promise<ForgeActionFailure | undefined> {
+    const refused = this.writable(ref, null)
+    if (refused !== undefined) return refused
+    const pull = await this.pullOf(ref, signal)
+    if ('code' in pull) return { code: pull.code === 'unauthenticated' ? 'unauthenticated' : 'failed', message: pull.message }
+    if (pull.draft) return undefined
+    return await this.send('PATCH', `${repositoryPath(ref)}/pulls/${ref.number}`, ref, signal, { title: `WIP: ${pull.title}` })
+  }
+
   /** Merge through the REST merge endpoint with `head_commit_id` set to the confirmed head, which Forgejo refuses once the head moved. */
   async merge(ref: ChangeRequestRef, request: MergeRequest, signal: AbortSignal): Promise<ForgeActionFailure | undefined> {
     const refused = this.writable(ref, request.headSha)
@@ -272,6 +326,27 @@ export class ForgejoProvider implements ForgeProvider {
     const current = await this.pullOf(ref, signal)
     const moved = !('code' in current) && current.head.sha !== request.headSha
     return { code: moved ? 'stale' : 'failed', message: written.failure.message }
+  }
+
+  /**
+   * Schedule the merge for when the checks succeed through the merge endpoint's `merge_when_checks_succeed`, once the
+   * head is still the confirmed one, or cancel the scheduled merge with `DELETE` on the same endpoint.
+   */
+  async setAutoMerge(ref: ChangeRequestRef, request: AutoMergeRequest, signal: AbortSignal): Promise<ForgeActionFailure | undefined> {
+    const refused = this.writable(ref, request.enabled ? request.headSha : null)
+    if (refused !== undefined) return refused
+    const path = `${repositoryPath(ref)}/pulls/${ref.number}/merge`
+    // A poll that runs during the write could read the old schedule, so it is dropped before and after.
+    this.schedules.delete(changeRequestKey(ref))
+    try {
+      if (!request.enabled) return await this.send('DELETE', path, ref, signal)
+      const pull = await this.pullOf(ref, signal)
+      if ('code' in pull) return { code: pull.code === 'unauthenticated' ? 'unauthenticated' : 'failed', message: pull.message }
+      if (pull.head.sha !== request.headSha) return { code: 'stale', message: `the head of pull request ${ref.number} is no longer ${request.headSha}` }
+      return await this.send('POST', path, ref, signal, { Do: request.method, merge_when_checks_succeed: true, head_commit_id: request.headSha })
+    } finally {
+      this.schedules.delete(changeRequestKey(ref))
+    }
   }
 
   async submitReview(ref: ChangeRequestRef, request: ForgeReviewRequest, signal: AbortSignal): Promise<ForgeReviewResult> {
@@ -298,6 +373,70 @@ export class ForgejoProvider implements ForgeProvider {
     return { body: pull.body ?? '', labels, labelsTruncated: false, images: {}, imagesExpireAt: null, createdAt: pull.created_at }
   }
 
+  async readConversation(ref: ChangeRequestRef, signal: AbortSignal): Promise<readonly ForgeConversationComment[] | ForgeFailure> {
+    const failure = this.hostFailure(ref.repository.host)
+    if (failure !== undefined) return failure
+    const read = await this.api.list(ref.repository.host, `${repositoryPath(ref)}/issues/${ref.number}/comments`, this.limits.maxReviewThreads, signal)
+    if ('ok' in read) return read.failure
+    const parsed = z.array(issueCommentSchema).safeParse(read.items)
+    if (!parsed.success) return { code: 'unavailable', message: 'unexpected Forgejo answer to the conversation read' }
+    return parsed.data.map((comment): ForgeConversationComment => ({
+      id: String(comment.id) as ForgeCommentId,
+      author: comment.user === null ? null : {
+        login: comment.user.login, bot: comment.user.type === 'bot',
+        avatarUrl: comment.user.avatar_url?.startsWith('/') === true ? `https://${ref.repository.host}${comment.user.avatar_url}` : comment.user.avatar_url ?? null,
+      },
+      body: comment.body,
+      createdAt: comment.created_at,
+      url: comment.html_url ?? null,
+    }))
+  }
+
+  /**
+   * Read the activity from the pull request's timeline: comments, submitted reviews with their decision, pushes as
+   * commits and force pushes, and the changes of state, at most `maxActivityItems` of the latest. The viewer can comment
+   * unless the repository is archived or the conversation is locked to users without write access.
+   */
+  async readActivity(ref: ChangeRequestRef, signal: AbortSignal): Promise<ChangeRequestActivity | ForgeFailure> {
+    const failure = this.hostFailure(ref.repository.host)
+    if (failure !== undefined) return failure
+    const { host } = ref.repository
+    const base = repositoryPath(ref)
+    const [pull, repoRead, timeline, reviews, listing] = await Promise.all([
+      this.pullOf(ref, signal), this.api.get(host, base, signal), loadTimeline(this.api, ref, this.limits.maxActivityItems, signal),
+      loadReviews(this.api, ref, signal),
+      this.api.list(host, `${base}/pulls/${ref.number}/commits?verification=false&files=false`, this.limits.maxCommits, signal),
+    ])
+    if ('code' in pull) return pull
+    if (!repoRead.ok) return repoRead.failure
+    if ('code' in timeline) return timeline
+    const repo = repoSchema.safeParse(repoRead.body)
+    if (!repo.success) return { code: 'unavailable', message: 'unexpected Forgejo answer to the activity read' }
+    // Reviews and commits only complete the items: without them a review reads as a comment and a commit has no title.
+    const commits = 'ok' in listing ? { success: false as const } : z.array(commitSchema).safeParse(listing.items)
+    const known = !('ok' in listing) && commits.success && !listing.truncated
+    // Forgejo lists commits newest first; the head is the first one then.
+    const listed = commits.success ? commits.data : []
+    const oldestFirst = listed[0]?.sha === pull.head.sha ? [...listed].reverse() : listed
+    const all = activityItems(timeline.entries, {
+      host, repository: `${ref.repository.owner}/${ref.repository.name}`,
+      reviews: new Map(('code' in reviews ? [] : reviews).map(review => [review.id, review])),
+      commitTitles: new Map(oldestFirst.map(commit => [commit.sha, commit.commit.message.split('\n', 1)[0] ?? ''])),
+      commits: oldestFirst.map(commit => commit.sha), author: pull.user, openedAt: pull.created_at, complete: !timeline.truncated && known,
+    })
+    const locked = pull.is_locked === true && repo.data.permissions?.push !== true
+    return {
+      items: all.slice(-this.limits.maxActivityItems), truncated: timeline.truncated || all.length > this.limits.maxActivityItems,
+      viewerCanComment: repo.data.archived !== true && !locked,
+    }
+  }
+
+  /** Post `body` as a comment of the pull request's conversation; a comment is never retried. */
+  async addComment(ref: ChangeRequestRef, body: string, signal: AbortSignal): Promise<ForgeActionFailure | undefined> {
+    const refused = this.writable(ref, null)
+    return refused ?? await this.send('POST', `${repositoryPath(ref)}/issues/${ref.number}/comments`, ref, signal, { body })
+  }
+
   /**
    * Rerun the Actions runs of the failed checks of the head commit once no check is pending. Forgejo reruns a whole
    * run, so the passing jobs of that run run again too.
@@ -322,6 +461,28 @@ export class ForgejoProvider implements ForgeProvider {
       started.push(String(run))
     }
     return undefined
+  }
+
+  /** Rerun one finished Actions job through `actions/jobs/<id>/rerun`; Forgejo reruns the jobs that need it too. */
+  async rerunJob(ref: ChangeRequestRef, job: ForgeJobId, signal: AbortSignal): Promise<ForgeActionFailure | undefined> {
+    const refused = this.writable(ref, null)
+    if (refused !== undefined) return refused
+    if (!/^\d+$/.test(job)) throw new Error(`forge-forgejo: invalid job ${JSON.stringify(job)}`)
+    return await this.send('POST', `${repositoryPath(ref)}/actions/jobs/${job}/rerun`, ref, signal)
+  }
+
+  /** List the Actions jobs of `headSha` with their steps: its runs, each run's jobs, and each job read for its steps. */
+  async jobs(ref: ChangeRequestRef, headSha: string, signal: AbortSignal): Promise<readonly ForgeJob[] | ForgeFailure> {
+    const failure = this.hostFailure(ref.repository.host)
+    if (failure !== undefined) return failure
+    if (!isCommit(headSha)) throw new Error(`forge-forgejo: invalid commit ${JSON.stringify(headSha)}`)
+    return await readJobs(this.api, ref, headSha, this.limits.maxConcurrentRequests, signal)
+  }
+
+  /** Read a job's log from `actions/jobs/<id>/logs`, which serves a running job's lines so far. */
+  async jobLog(ref: ChangeRequestRef, job: ForgeJobId, step: number | null, signal: AbortSignal): Promise<string | ForgeFailure> {
+    const failure = this.hostFailure(ref.repository.host)
+    return failure ?? await readJobLog(this.api, ref, job, step, signal)
   }
 
   async requestReviews(
@@ -474,6 +635,23 @@ export class ForgejoProvider implements ForgeProvider {
     return entry
   }
 
+  /**
+   * The automatic merge the pull request's timeline shows scheduled, read again once the pull request's update time
+   * changes; null for a pull request that is not open.
+   * @returns undefined when the timeline cannot be read, which leaves the snapshot without an automatic merge.
+   */
+  private async scheduledMerge(ref: ChangeRequestRef, pull: PullNode, signal: AbortSignal): Promise<ScheduledMerge | null | undefined> {
+    if (pull.merged || pull.state === 'closed') return null
+    const key = changeRequestKey(ref)
+    const kept = this.schedules.get(key)
+    if (kept?.updatedAt === pull.updated_at) return kept.scheduled
+    const timeline = await loadTimeline(this.api, ref, this.limits.maxActivityItems, signal)
+    if ('code' in timeline) return undefined
+    const scheduled = scheduledMergeOf(timeline.entries)
+    this.schedules.set(key, { updatedAt: pull.updated_at, scheduled })
+    return scheduled
+  }
+
   private async pullOf(ref: ChangeRequestRef, signal: AbortSignal): Promise<PullNode | ForgeFailure> {
     const read = await this.api.get(ref.repository.host, `${repositoryPath(ref)}/pulls/${ref.number}`, signal)
     if (!read.ok) return read.failure
@@ -482,7 +660,7 @@ export class ForgejoProvider implements ForgeProvider {
   }
 
   private async send(
-    method: 'POST' | 'PATCH', path: string, ref: ChangeRequestRef, signal: AbortSignal, json?: unknown,
+    method: 'POST' | 'PATCH' | 'DELETE', path: string, ref: ChangeRequestRef, signal: AbortSignal, json?: unknown,
   ): Promise<ForgeActionFailure | undefined> {
     const written: ApiResult = await this.api.request(ref.repository.host, path, signal, { method, ...json === undefined ? {} : { json } })
     return written.ok ? undefined : actionFailure(written as ApiFailure)

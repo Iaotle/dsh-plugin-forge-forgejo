@@ -87,12 +87,14 @@ export async function loadComments(
   let failure: ForgeFailure | undefined
   let truncated = reviews.length >= MAX_REVIEWS
   await pool(withComments, concurrency, async (review) => {
-    const read = await api.list(ref.repository.host, `${repositoryPath(ref)}/pulls/${ref.number}/reviews/${review.id}/comments`, MAX_COMMENTS, signal)
-    if ('ok' in read) { failure ??= read.failure; return }
-    const parsed = z.array(reviewCommentSchema).safeParse(read.items)
+    // Forgejo answers this listing whole and ignores `page` and `limit`, so a paged read would ask for page after page
+    // of the same comments until MAX_COMMENTS: one read takes all of them.
+    const read = await api.get(ref.repository.host, `${repositoryPath(ref)}/pulls/${ref.number}/reviews/${review.id}/comments`, signal)
+    if (!read.ok) { failure ??= read.failure; return }
+    const parsed = z.array(reviewCommentSchema).safeParse(read.body)
     if (!parsed.success) { failure ??= { code: 'unavailable', message: 'unexpected Forgejo answer to the review comment read' }; return }
-    truncated ||= read.truncated
-    comments.push(...parsed.data)
+    truncated ||= parsed.data.length > MAX_COMMENTS
+    comments.push(...parsed.data.slice(0, MAX_COMMENTS))
   })
   return failure ?? { comments: comments.sort((left, right) => left.id - right.id), truncated }
 }
@@ -214,16 +216,17 @@ export async function readReviewThreads(
   const [pullRead, userRead, repoRead] = await Promise.all([
     api.get(host, `${base}/pulls/${ref.number}`, signal), api.get(host, 'user', signal), api.get(host, base, signal),
   ])
-  for (const read of [pullRead, userRead, repoRead]) if (!read.ok) return read.failure
+  for (const read of [pullRead, repoRead]) if (!read.ok) return read.failure
   const pull = pullSchema.safeParse((pullRead as { body: unknown }).body)
-  const user = userSchema.safeParse((userRead as { body: unknown }).body)
+  // A token without read:user cannot name the viewer; the threads still read, with no pending review and no own comments.
+  const user = userRead.ok ? userSchema.safeParse(userRead.body) : undefined
   const repo = repoSchema.safeParse((repoRead as { body: unknown }).body)
-  if (!pull.success || !user.success || !repo.success) return { code: 'unavailable', message: 'unexpected Forgejo answer to the review read' }
+  if (!pull.success || user?.success === false || !repo.success) return { code: 'unavailable', message: 'unexpected Forgejo answer to the review read' }
   if (pull.data.head.sha !== headSha) return { code: 'stale', message: `the head of pull request ${ref.number} is no longer ${headSha}` }
   const reviews = await loadReviews(api, ref, signal)
   if ('code' in reviews) return reviews
-  const viewer = user.data.login
-  const pending = pendingOf(reviews, viewer)
+  const viewer = user?.data.login ?? null
+  const pending = viewer === null ? null : pendingOf(reviews, viewer)
   const loaded = await loadComments(api, ref, reviews, limits.maxConcurrentRequests, signal)
   if ('code' in loaded) return loaded
   const open = pull.data.state === 'open' && !pull.data.merged

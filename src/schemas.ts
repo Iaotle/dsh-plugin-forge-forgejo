@@ -24,6 +24,7 @@ export const pullSchema = z.object({
   draft: z.boolean(),
   merged: z.boolean(),
   mergeable: z.boolean(),
+  is_locked: z.boolean().nullish(),
   user: userSchema.nullable(),
   additions: z.number().nullish(),
   deletions: z.number().nullish(),
@@ -44,6 +45,7 @@ export type PullNode = z.infer<typeof pullSchema>
 /** A repository: the signed-in user's permissions and the merge and update methods it enables. */
 export const repoSchema = z.object({
   default_branch: z.string(),
+  archived: z.boolean().nullish(),
   permissions: z.object({ admin: z.boolean(), push: z.boolean(), pull: z.boolean() }).nullish(),
   allow_merge_commits: z.boolean().nullish(),
   allow_rebase: z.boolean().nullish(),
@@ -69,6 +71,7 @@ export type BranchNode = z.infer<typeof branchSchema>
 export const combinedStatusSchema = z.object({
   state: z.string(),
   total_count: z.number(),
+  // Forgejo answers `null`, not `[]`, for a commit that has no statuses.
   statuses: z.array(z.object({
     context: z.string(),
     status: z.string(),
@@ -84,6 +87,7 @@ export const runsSchema = z.object({
     id: z.number(),
     index_in_repo: z.number(),
     workflow_id: z.string().nullish(),
+    event: z.string().nullish(),
     status: z.string(),
     started: z.string().nullish(),
     stopped: z.string().nullish(),
@@ -92,6 +96,25 @@ export const runsSchema = z.object({
 })
 /** One validated Actions run. */
 export type RunNode = z.infer<typeof runsSchema>['workflow_runs'][number]
+
+/** One Actions job; a job read lists its steps, a run's job listing does not. */
+export const jobSchema = z.object({
+  id: z.number(),
+  run_id: z.number(),
+  name: z.string(),
+  attempt: z.number().nullish(),
+  status: z.string(),
+  html_url: z.string().nullish(),
+  steps: z.array(z.object({
+    number: z.number(),
+    name: z.string(),
+    status: z.string(),
+    started: z.string().nullish(),
+    stopped: z.string().nullish(),
+  })).nullish(),
+})
+/** One validated Actions job. */
+export type JobNode = z.infer<typeof jobSchema>
 
 /** A review of a pull request; the listing holds only the signed-in user's pending review. */
 export const reviewSchema = z.object({
@@ -127,6 +150,15 @@ export const reviewCommentSchema = z.object({
 /** A validated review comment. */
 export type ReviewCommentNode = z.infer<typeof reviewCommentSchema>
 
+/** A comment of a pull request's conversation. */
+export const issueCommentSchema = z.object({
+  id: z.number(),
+  body: z.string(),
+  user: userSchema.nullable(),
+  created_at: z.string(),
+  html_url: z.string().nullish(),
+})
+
 /** A commit of a pull request. */
 export const commitSchema = z.object({
   sha: z.string(),
@@ -139,3 +171,25 @@ export type CommitNode = z.infer<typeof commitSchema>
 
 /** An issue a pull request description names. */
 export const issueSchema = z.object({ number: z.number(), title: z.string(), state: z.string(), html_url: z.string() })
+
+/** One entry of a pull request's timeline: `type` names what happened and decides which other fields are set. */
+export const timelineEntrySchema = z.object({
+  id: z.number(),
+  type: z.string(),
+  html_url: z.string().nullish(),
+  user: userSchema.nullish(),
+  body: z.string().nullish(),
+  created_at: z.string(),
+  old_title: z.string().nullish(),
+  new_title: z.string().nullish(),
+  old_ref: z.string().nullish(),
+  new_ref: z.string().nullish(),
+  review_id: z.number().nullish(),
+  removed_assignee: z.boolean().nullish(),
+  assignee: userSchema.nullish(),
+  assignee_team: z.object({ name: z.string() }).nullish(),
+  label: z.object({ name: z.string() }).nullish(),
+  ref_issue: z.object({ number: z.number(), repository: z.object({ full_name: z.string() }).nullish() }).nullish(),
+})
+/** A validated timeline entry. */
+export type TimelineEntry = z.infer<typeof timelineEntrySchema>

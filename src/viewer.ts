@@ -38,8 +38,8 @@ export interface Hit {
 
 /** The lists the search found, most recently updated first. */
 export interface FoundLists {
-  /** Login of the signed-in user. */
-  readonly viewer: string
+  /** Login of the signed-in user, or null when the token lacks the read:user scope that names it. */
+  readonly viewer: string | null
   /** Each asked list; its length is the number of pull requests found, at least the scan limit when the search held more. */
   readonly lists: ReadonlyMap<ForgeViewerFilter, readonly Hit[]>
 }
@@ -76,10 +76,11 @@ export async function findViewerLists(
   api: ForgejoApi, host: string, filters: readonly ForgeViewerFilter[], repository: Pick<ForgeRepository, 'owner' | 'name'> | null,
   signal: AbortSignal,
 ): Promise<FoundLists | ForgeFailure> {
+  // The searches below act as the token's own user, so the login only labels the list; a token without read:user still lists.
   const user = await api.get(host, 'user', signal)
-  if (!user.ok) return user.failure
-  const login = userSchema.safeParse(user.body)
-  if (!login.success) return { code: 'unavailable', message: 'unexpected Forgejo answer to the user read' }
+  if (!user.ok && user.status !== 403) return user.failure
+  const login = user.ok ? userSchema.safeParse(user.body) : undefined
+  if (login?.success === false) return { code: 'unavailable', message: 'unexpected Forgejo answer to the user read' }
   const needed = [...new Set(filters.flatMap(filter => filter === 'involved' ? [...SEARCHES.involved, ...SEARCHES.authored, ...SEARCHES['review-requested']] : SEARCHES[filter]))]
   const results = new Map<string, Hit[]>()
   const reads = await Promise.all(needed.map(async params => ({ params, hits: await search(api, host, params, signal) })))
@@ -101,7 +102,7 @@ export async function findViewerLists(
     }
     lists.set(filter, [...found.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)))
   }
-  return { viewer: login.data.login, lists }
+  return { viewer: login?.data.login ?? null, lists }
 }
 
 /** The filters this provider lists. */

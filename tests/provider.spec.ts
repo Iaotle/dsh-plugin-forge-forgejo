@@ -1,6 +1,6 @@
 import { ForgejoApi } from '../src/api.ts'
 import { changeRequestKey } from '@deepseek-ai/dsh-experimental-forge'
-import type { ForgeFailure, ForgeReviewData, ForgeThreadId } from '@deepseek-ai/dsh-experimental-forge'
+import type { ForgeFailure, ForgeJobId, ForgeReviewData, ForgeThreadId } from '@deepseek-ai/dsh-experimental-forge'
 import { describe, expect, it } from 'vitest'
 import { BASE, fakeHost, HEAD, HOST, OLD, pull, ref, repo, repository, user } from './fake.ts'
 
@@ -45,6 +45,14 @@ function routes(over: Parameters<typeof fakeHost>[0] = {}): Parameters<typeof fa
 }
 
 describe('ForgejoProvider status', () => {
+  it('reads a commit with no statuses, which Forgejo answers with null instead of a list', async () => {
+    const { provider } = fakeHost(routes({
+      [`GET repos/owner/app/commits/${HEAD}/status`]: { body: { state: '', sha: '', total_count: 0, statuses: null } },
+    }))
+    const snapshot = (await provider.fetch([ref], signal)).get(changeRequestKey(ref))
+    expect(snapshot).toMatchObject({ checks: [], checksRollup: 'none' })
+  })
+
   it('reads a snapshot with checks, reviewers, threads and closing issues', async () => {
     const { provider } = fakeHost(routes())
     const result = await provider.fetch([ref], signal)
@@ -84,6 +92,22 @@ describe('ForgejoProvider status', () => {
     expect(draft).toMatchObject({ body: 'draft', pending: true, viewerCanEdit: true, viewerCanDelete: true })
   })
 
+  it('reads review threads with a token that lacks read:user, naming no viewer', async () => {
+    const { provider } = fakeHost(routes({ 'GET user': { status: 403, body: { message: 'token does not have at least one of required scope(s): [read:user]' } } }))
+    const data = await provider.readReview(ref, HEAD, signal) as ForgeReviewData
+    expect(data.viewer).toBeNull()
+    expect(data.pendingReview).toBeNull()
+    expect(data.threads.length).toBeGreaterThan(0)
+  })
+
+  it('reads a review\'s comments with one request, as Forgejo answers that listing whole whatever page is asked', async () => {
+    const whole = JSON.stringify([comment(10, 1), comment(11, 1, { position: 0, original_position: 4, commit_id: BASE })])
+    const { provider, calls } = fakeHost(routes({ 'GET repos/owner/app/pulls/7/reviews/1/comments': { text: whole } }))
+    const data = await provider.readReview(ref, HEAD, signal) as ForgeReviewData
+    expect(data.threads.flatMap(thread => thread.comments.map(entry => entry.body)).filter(body => body !== 'draft')).toEqual(['comment 10', 'comment 11'])
+    expect(calls.filter(call => call.path.startsWith('repos/owner/app/pulls/7/reviews/1/comments'))).toHaveLength(1)
+  })
+
   it('refuses a review read at a head that moved', async () => {
     const { provider } = fakeHost(routes())
     expect(await provider.readReview(ref, 'f'.repeat(40), signal)).toMatchObject({ code: 'stale' })
@@ -105,14 +129,22 @@ describe('ForgejoProvider status', () => {
   it('reports a missing token as unauthenticated and a rejected one by status', async () => {
     const none = fakeHost(routes(), null)
     expect(await none.provider.readiness(HOST, signal)).toMatchObject({ state: 'unauthenticated' })
-    const rejected = fakeHost({ 'GET user': { status: 401, body: { message: 'bad token' } } })
+    const rejected = fakeHost({ 'GET repos/search': { status: 401, body: { message: 'bad token' } } })
     expect(await rejected.provider.readiness(HOST, signal)).toEqual({ state: 'unauthenticated', message: 'bad token', signIn: null })
     expect(await rejected.provider.readiness('other.test', signal)).toMatchObject({ state: 'unavailable' })
   })
 
+  it('is ready for a token that lacks the read:user scope', async () => {
+    const scoped = fakeHost({
+      'GET user': { status: 403, body: { message: 'token does not have at least one of required scope(s): [read:user]' } },
+      'GET repos/search': { body: { ok: true, data: [] } },
+    })
+    expect(await scoped.provider.readiness(HOST, signal)).toEqual({ state: 'ready', message: null, signIn: null })
+  })
+
   it('never repeats the access token in a failure message', async () => {
     const token = 'tok-123'
-    const echoed = fakeHost({ 'GET user': { status: 401, body: { message: `access token does not exist [sha: ${token}]`, errors: [`task with token "${token}"`] } } }, token)
+    const echoed = fakeHost({ 'GET repos/search': { status: 401, body: { message: `access token does not exist [sha: ${token}]`, errors: [`task with token "${token}"`] } } }, token)
     const readiness = await echoed.provider.readiness(HOST, signal)
     expect(JSON.stringify(readiness)).not.toContain(token)
     expect(readiness).toMatchObject({ state: 'unauthenticated' })
@@ -164,6 +196,29 @@ describe('ForgejoProvider writes', () => {
     expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: { title: 'Change app' } })
   })
 
+  it('returns a pull request to draft by prefixing its title once', async () => {
+    const { provider, calls } = fakeHost(routes({
+      'GET repos/owner/app/pulls/7': { body: pull({ draft: false, title: 'Change app' }) },
+      'PATCH repos/owner/app/pulls/7': { status: 201 },
+    }))
+    expect(await provider.markDraft(ref, signal)).toBeUndefined()
+    expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: { title: 'WIP: Change app' } })
+    const already = fakeHost(routes({ 'GET repos/owner/app/pulls/7': { body: pull({ draft: true, title: 'WIP: Change app' }) } }))
+    expect(await already.provider.markDraft(ref, signal)).toBeUndefined()
+    expect(already.calls.some(call => call.method === 'PATCH')).toBe(false)
+  })
+
+  it('reads the conversation comments of a pull request', async () => {
+    const { provider } = fakeHost(routes({
+      'GET repos/owner/app/issues/7/comments': { body: [
+        { id: 31, body: 'looks fine', user: user('bob'), created_at: '2026-01-02T00:00:00Z', html_url: 'https://x/c31' },
+      ] },
+    }))
+    expect(await provider.readConversation(ref, signal)).toMatchObject([
+      { id: '31', body: 'looks fine', author: { login: 'bob' }, createdAt: '2026-01-02T00:00:00Z', url: 'https://x/c31' },
+    ])
+  })
+
   it('reruns each failed run once, and refuses while a check is pending or the head moved', async () => {
     const rerun = fakeHost(routes({ 'POST repos/owner/app/actions/runs/900/rerun': { status: 204 } }))
     expect(await rerun.provider.rerunChecks(ref, { headSha: HEAD }, signal)).toBeUndefined()
@@ -173,6 +228,17 @@ describe('ForgejoProvider writes', () => {
       [`GET repos/owner/app/commits/${HEAD}/status`]: { body: { ...combined, statuses: [{ ...combined.statuses[1], status: 'pending' }] } },
     }))
     expect(await pending.provider.rerunChecks(ref, { headSha: HEAD }, signal)).toEqual({ code: 'failed', message: 'checks are still running' })
+  })
+
+  it('reruns one job by its id, and reports a refusal', async () => {
+    const { provider, calls } = fakeHost(routes({
+      'POST repos/owner/app/actions/jobs/42821/rerun': { status: 204 },
+      'POST repos/owner/app/actions/jobs/42822/rerun': { status: 400, body: { message: 'job is not done' } },
+    }))
+    expect(await provider.rerunJob(ref, '42821' as ForgeJobId, signal)).toBeUndefined()
+    expect(calls.filter(call => call.path.endsWith('/rerun')).map(call => call.path)).toEqual(['repos/owner/app/actions/jobs/42821/rerun'])
+    expect(await provider.rerunJob(ref, '42822' as ForgeJobId, signal)).toMatchObject({ code: 'failed' })
+    await expect(provider.rerunJob(ref, '1/../2' as ForgeJobId, signal)).rejects.toThrow('invalid job')
   })
 
   it('publishes a review with inline comments on the confirmed head', async () => {
@@ -372,6 +438,15 @@ describe('ForgejoProvider viewer lists', () => {
     expect(list).toMatchObject({ viewer: 'carol', total: 1, items: [{ ref: { number: 8 }, viewerRequest: { team: null }, viewerReview: { verdict: 'approved' }, checksRollup: 'failure' }] })
     const authored = await provider.listForViewer({ host: HOST, filter: 'authored', repository: null, limit: 10 }, signal)
     expect(authored).toMatchObject({ items: [{ ref: { number: 7 }, viewerRequest: null, viewerReview: null }] })
+  })
+
+  it('lists with a token that lacks read:user, naming no viewer', async () => {
+    const { provider } = fakeHost({
+      ...viewerRoutes(), 'GET user': { status: 403, body: { message: 'token does not have at least one of required scope(s): [read:user]' } },
+    })
+    const list = await provider.listForViewer({ host: HOST, filter: 'authored', repository: null, limit: 10 }, signal)
+    expect(list).toMatchObject({ viewer: null, total: 1, items: [{ ref: { number: 7 }, viewerReview: null }] })
+    expect(await provider.countForViewer(HOST, signal)).toBeInstanceOf(Map)
   })
 
   it('keeps the involved list apart from the other two, newest first, and counts every list', async () => {

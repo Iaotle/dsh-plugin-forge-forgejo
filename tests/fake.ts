@@ -34,7 +34,7 @@ export function fakeHost(
     return new Response(answer.status === 204 ? null : body, responseInit)
   }) as typeof fetch
   const api = new ForgejoApi(async () => token ?? undefined, { timeoutMs: 5_000, maxResponseBytes: 1_000_000 }, transport)
-  const limits = { maxReviewThreads: 100, maxCommits: 100, maxConcurrentRequests: 2, maxViewerItems: 50 }
+  const limits = { maxReviewThreads: 100, maxActivityItems: 100, maxCommits: 100, maxConcurrentRequests: 2, maxViewerItems: 50 }
   const provider = new ForgejoProvider(api, [HOST], limits)
   return { calls, api, provider }
 }

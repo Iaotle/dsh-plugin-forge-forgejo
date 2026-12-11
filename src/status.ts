@@ -1,12 +1,13 @@
 /** Maps Forgejo pull request reads onto a change request snapshot. */
 
 import type {
-  BranchUpdateMethod, ChangeRequestCheck, ChangeRequestIssue, ChangeRequestRef, ChangeRequestReviewer, ChangeRequestSnapshot,
-  ChangeRequestSummary, CheckState, ChecksRollup, ForgeCheckId, MergeMethod, ReviewDecision, ReviewVerdict,
+  BranchUpdateMethod, ChangeRequestAutoMerge, ChangeRequestCheck, ChangeRequestIssue, ChangeRequestRef, ChangeRequestReviewer,
+  ChangeRequestSnapshot, ChangeRequestSummary, CheckState, ChecksRollup, ForgeCheckId, MergeMethod, ReviewDecision, ReviewVerdict,
 } from '@deepseek-ai/dsh-experimental-forge'
 import type { BranchNode, PullNode, RepoNode, ReviewNode, RunNode } from './schemas.ts'
 import { combinedStatusSchema } from './schemas.ts'
 import type { z } from 'zod'
+import type { ScheduledMerge } from './activity.ts'
 import { absoluteUrl } from './urls.ts'
 
 /** A combined commit status as Forgejo reports it. */
@@ -27,6 +28,8 @@ export interface StatusParts {
   readonly threadsTruncated: boolean
   readonly closingIssues: readonly ChangeRequestIssue[]
   readonly closingIssuesTruncated: boolean
+  /** The automatic merge the timeline shows scheduled, null for none, undefined while the timeline could not be read. */
+  readonly scheduledMerge?: ScheduledMerge | null | undefined
   /** Signed-in login, or null when unknown. */
   readonly viewer: string | null
 }
@@ -193,6 +196,33 @@ function updateMethodsOf(repo: RepoNode): BranchUpdateMethod[] {
 }
 
 /**
+ * How a pull request stands with Forgejo's automatic merge. Forgejo names neither the method nor a flag on the pull
+ * request, so a merge is scheduled while the latest scheduling entry of the timeline is not a cancellation. It can be
+ * scheduled while the pull request is open, mergeable, not a draft, the user may merge it, and something still holds
+ * the merge back, since one that can merge now is merged directly. Whoever may merge it can cancel it, and so can the
+ * account that scheduled it.
+ * @param scheduled - the scheduled merge, or null for none.
+ * @param viewer - signed-in login, or null when unknown.
+ * @param facts - what decides whether the user may schedule or cancel it.
+ * @returns the automatic merge.
+ */
+function autoMergeOf(
+  scheduled: ScheduledMerge | null, viewer: string | null,
+  facts: { open: boolean; canMerge: boolean; mergeable: boolean; draft: boolean; methods: number; waiting: boolean },
+): ChangeRequestAutoMerge {
+  const enabled = facts.open && scheduled !== null
+  const enabledBy = enabled ? scheduled?.enabledBy ?? null : null
+  const own = enabledBy !== null && viewer !== null && enabledBy.toLowerCase() === viewer.toLowerCase()
+  return {
+    enabled,
+    method: null,
+    enabledBy,
+    canEnable: facts.open && !enabled && !facts.draft && facts.mergeable && facts.canMerge && facts.methods > 0 && facts.waiting,
+    canDisable: enabled && (facts.canMerge || own),
+  }
+}
+
+/**
  * Build a snapshot from the pieces of one read.
  * @param parts - the pull request and what was read with it.
  * @returns the snapshot.
@@ -211,6 +241,9 @@ export function snapshotOf(parts: StatusParts): ChangeRequestSnapshot {
   const sameRepository = pull.head.repo != null && pull.head.repo.full_name === pull.base.repo?.full_name
   const behind = pull.merge_base != null && pull.merge_base !== pull.base.sha
   const canMerge = branch?.user_can_merge ?? push
+  const mergeReady = open && !pull.draft && mergeability === 'mergeable' && canMerge && decision !== 'changes-requested' && decision !== 'review-required'
+    && (branch?.enable_status_check !== true || rollup === 'success')
+  const methods = mergeMethodsOf(repo)
   return {
     ref,
     url: pull.html_url,
@@ -225,9 +258,13 @@ export function snapshotOf(parts: StatusParts): ChangeRequestSnapshot {
     additions: pull.additions ?? 0,
     deletions: pull.deletions ?? 0,
     mergeability,
-    mergeReady: open && !pull.draft && mergeability === 'mergeable' && canMerge && decision !== 'changes-requested' && decision !== 'review-required'
-      && (branch?.enable_status_check !== true || rollup === 'success'),
-    mergeMethods: mergeMethodsOf(repo),
+    mergeReady,
+    mergeMethods: methods,
+    ...parts.scheduledMerge === undefined ? {} : {
+      autoMerge: autoMergeOf(parts.scheduledMerge, parts.viewer, {
+        open, canMerge, mergeable: mergeability === 'mergeable', draft: pull.draft, methods: methods.length, waiting: !mergeReady || rollup === 'pending',
+      }),
+    },
     branchUpdates: open && behind && sameRepository && mergeability === 'mergeable' && push ? updateMethodsOf(repo) : [],
     reviewDecision: decision,
     reviewers: reviewersOf(parts, verdicts),
@@ -249,16 +286,16 @@ export function snapshotOf(parts: StatusParts): ChangeRequestSnapshot {
 /**
  * Build a viewer list entry from the pieces of one read.
  * @param parts - the pull request, its head status, reviews, and closing issues.
- * @param viewer - login of the signed-in user.
+ * @param viewer - login of the signed-in user, or null when the host does not name one.
  * @returns the entry.
  */
 export function summaryOf(
-  parts: Pick<StatusParts, 'ref' | 'pull' | 'branch' | 'combined' | 'reviews' | 'closingIssues' | 'closingIssuesTruncated'>, viewer: string,
+  parts: Pick<StatusParts, 'ref' | 'pull' | 'branch' | 'combined' | 'reviews'>, viewer: string | null,
 ): ChangeRequestSummary {
   const { ref, pull } = parts
   const host = ref.repository.host
   const verdicts = verdictsOf(parts.reviews, host)
-  const mine = [...verdicts].find(([login]) => login.toLowerCase() === viewer.toLowerCase())?.[1]
+  const mine = viewer === null ? undefined : [...verdicts].find(([login]) => login.toLowerCase() === viewer.toLowerCase())?.[1]
   return {
     ref,
     url: pull.html_url,
@@ -269,9 +306,9 @@ export function summaryOf(
     checksRollup: rollupOf(parts.combined),
     reviewDecision: decisionOf(verdicts, parts.branch?.required_approvals ?? 0),
     viewerReview: mine === undefined ? null : { verdict: mine.verdict, reviewedSha: mine.sha },
-    viewerRequest: (pull.requested_reviewers ?? []).some(user => user.login.toLowerCase() === viewer.toLowerCase()) ? { team: null } : null,
-    closingIssues: parts.closingIssues,
-    closingIssuesTruncated: parts.closingIssuesTruncated,
+    viewerRequest: viewer !== null && (pull.requested_reviewers ?? []).some(user => user.login.toLowerCase() === viewer.toLowerCase())
+      ? { team: null }
+      : null,
     updatedAt: pull.updated_at,
   }
 }
