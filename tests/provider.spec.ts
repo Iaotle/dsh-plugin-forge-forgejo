@@ -445,7 +445,7 @@ describe('ForgejoProvider viewer lists', () => {
       ...viewerRoutes(), 'GET user': { status: 403, body: { message: 'token does not have at least one of required scope(s): [read:user]' } },
     })
     const list = await provider.listForViewer({ host: HOST, filter: 'authored', repository: null, limit: 10 }, signal)
-    expect(list).toMatchObject({ viewer: null, total: 1, items: [{ ref: { number: 7 }, viewerReview: null }] })
+    expect(list).toMatchObject({ viewer: '', total: 1, items: [{ ref: { number: 7 }, viewerReview: null }] })
     expect(await provider.countForViewer(HOST, signal)).toBeInstanceOf(Map)
   })
 
